@@ -366,7 +366,7 @@ that path.
 
 Since commit `c1abe56` ("Announce a pressed hint in last_action") the press path
 asks whether the pressed button carries a hint (`hint_label` in
-`src/event_loop/convert_event.rs`, matched against the held buttons with the same
+`src/event_loop/state.rs`, called from `convert_event.rs`, matched against the held buttons with the same
 exact rule) and announces the hint's text as `last_action` on the press
 (`keys_announcement` in `src/machine.rs`). Only hints: a plain base binding still
 announces nothing even with a label. Read-only, `resolve_binding` untouched,
