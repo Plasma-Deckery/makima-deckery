@@ -4,6 +4,12 @@
 differs from the design as first written, the section is marked *(changed
 during implementation)*.
 
+This is a design record. File and line references to `event_reader.rs` are from
+the time it was written; that file has since been split into `src/event_loop/`
+(reading, converting, IPC, state), `src/machine.rs` (the decisions) and
+`src/resolver.rs`. The behaviour described is current unless a section says
+otherwise.
+
 ## The problem
 
 Some of the most useful shortcuts on the Deck are never *bound* — they simply
@@ -26,11 +32,9 @@ The intuitive fix is to make `R5` a custom modifier and write `R5-Up = { keys =
 [...], label = "Jump to Top" }`. Two things break.
 
 **`L1-R5` dies.** A button that is both a custom modifier *and* carries a base
-remap hits the Custom Modifier Intercept at
-[`event_reader.rs:1329`](../src/event_reader.rs). That branch emits the remap
-output, tracks the input key, and then `return`s at
-[`event_reader.rs:1372`](../src/event_reader.rs) — before `resolve_binding` ever
-runs. Any combo with R5 on the *right* side is unreachable from that moment on.
+remap hits the Custom Modifier Intercept (then in `event_reader.rs`). That branch
+emits the remap output, tracks the input key, and then returns — before
+`resolve_binding` ever runs. Any combo with R5 on the *right* side is unreachable from that moment on.
 In the live config that is the Voice Control module's `L1-R5` (OpenWhispr).
 
 **The automatic modifier pass-through is lost.** Writing `R5-Up` explicitly makes
@@ -42,7 +46,7 @@ by hand in every entry.
 ### What must keep working
 
 Unbound modifier combinations survive today through step 5 of the resolver,
-[`resolver.rs:133`](../src/resolver.rs): no combo match → fall back to the base
+`src/resolver.rs`: no combo match → fall back to the base
 remap with `is_fallback = true`, which deliberately does **not** release the held
 modifier outputs. Ctrl stays down, `KEY_UP` goes out, the OS sees Ctrl+Up.
 
@@ -144,8 +148,8 @@ Two buttons may emit the same key. This is not hypothetical; the live base confi
 has it:
 
 ```
-Steam Deck Base.toml:26   R2 = { keys = ["BTN_LEFT"], ... }
-Steam Deck Base.toml:47   R3 = ["BTN_LEFT"]
+Steam Deck Base.toml   R2 = { keys = ["BTN_LEFT"], ... }
+Steam Deck Base.toml   R3 = { keys = ["BTN_LEFT"], silent = true }
 ```
 
 Rule: **a hint that resolves to several buttons is shown on all of them**, plus a
@@ -160,7 +164,7 @@ keys are resolved in sorted order, so the winner is the same on every run.
 ### Matching is exact
 
 The comparison reuses the rule already used for real combos, extracted as
-`shown_under` at [`state_export.rs:263`](../src/state_export.rs): length equality
+`shown_under` in `src/state_export.rs` (`build_state`): length equality
 *plus* subset. All four passes call it, so hints and real combos cannot drift.
 
 - `KEY_LEFTCTRL-KEY_LEFTSHIFT-KEY_M` fires only when exactly {Ctrl, Shift} are held.
@@ -205,11 +209,17 @@ read as "this app rebound A", which is exactly what hints exist not to do.
 `"virtual": true`. This is what tells the HUD "there is something to discover
 here" *before* the button is pressed. It widens the meaning of the field from
 "unlocks a combo" to "unlocks a combo **or** reveals hints"; that shift is
-recorded in the comment above [`state_export.rs:445`](../src/state_export.rs).
+recorded in the comment above the `available_modifiers` pass in `src/state_export.rs`.
 
 **`held_modifiers` — deliberately NOT touched.** It means makima's own internal
 button modifiers. Adding virtual entries there would contradict the model. This
 was raised and rejected.
+
+**`context.held_hint_modifiers`** *(added later, makima-deckery 2.0.0~beta1-10)* —
+the complement: hint modifiers held right now that are not real modifiers, in
+the same button-name encoding as the keys of `available_modifiers`
+(e.g. `["BTN_GRIPR2"]` while R5 is held). It lets the HUD draw a held R5 like a
+held L1 without touching `held_modifiers`. Real modifiers never appear in it.
 
 ## The HUD *(changed during implementation)*
 
@@ -244,8 +254,9 @@ or a label, so `"action": []` plus a label works.
 **Origin** comes from `Hint::from_override`, set by `resolve_hints`. The merge
 flattens base and override hints into one map, so without it every hint would
 report the active config and a base-config hint would render as an app-specific
-override in every app. Inert with today's configs — all hints live in app
-configs — and load-bearing the moment the first hint is written into the base.
+override in every app. This is load-bearing: the shipped base config carries
+the Ctrl hints (`KEY_LEFTCTRL-KEY_BACKSPACE`, `-KEY_LEFT`, `-KEY_RIGHT`), and
+without the flag they would render as app-specific in every app.
 The same flag answers `has_app_combos` for a virtual modifier, which asks the
 identical question one level up: is anything behind this button app-specific?
 
@@ -287,8 +298,8 @@ the existing `keys = []` labels, but at larger scale.
 
 ## One wrinkle: `KEY_LEFTCTRL` means two different things
 
-`KEY_LEFTCTRL` is in the hardcoded `default_modifiers` list at
-[`config.rs:740`](../src/config.rs), together with Shift, Alt, Meta and the Right
+`KEY_LEFTCTRL` is in the hardcoded `default_modifiers` list in
+`src/config.rs` (`parse_modifiers` callers), together with Shift, Alt, Meta and the Right
 variants. Those go into `mapped_modifiers.all` and are tracked by
 `toggle_modifiers` when they arrive as *input* events.
 
@@ -302,10 +313,11 @@ In `[hints]` the same string means the opposite: "a button that *emits*
 On the Steam Deck this is inert — the gamepad never emits `KEY_LEFTCTRL` as
 input, so the remap meaning is dead on this device. But it is a genuine semantic
 shift between sections, and belongs in a comment above every `[hints]` section.
-Today that is only `apps/Claude Desktop.toml`; the base config has no hints.
+The shipped `[hints]` sections are in `Steam Deck Base.toml` (the Ctrl hints)
+and in app configs such as `apps/Claude Desktop.toml`.
 
-The "emits X" notion is not an invention: [`state_export.rs:226`](../src/state_export.rs)
-already treats a custom modifier as active when its output key is among the held
+The "emits X" notion is not an invention: `active_input_modifiers` in
+`src/state_export.rs` already treats a custom modifier as active when its output key is among the held
 modifiers. Hints build on that precedent.
 
 ## Rejected alternatives
@@ -346,21 +358,19 @@ plan predicted would be zero.
 6. A modifier-less hint never reaches `modifier_active` and never turns its own
    trigger into an entry in `available_modifiers`.
 
-## Deferred: `last_action`
+## `last_action` *(implemented later)*
 
-A hint currently produces no OSD toast. Pressing R5+Up fires the base remap, so
-`set_last_emitted` ([`event_reader.rs:2012`](../src/event_reader.rs)) records
-nothing useful — and note that R5 is not a modifier at all, so neither
-`is_combo` nor `is_fallback` is set on that path. The earlier draft of this
-document had that wrong.
+At first a hint produced no OSD toast: pressing R5+Up fires the base remap, and
+R5 is not a modifier at all, so neither `is_combo` nor `is_fallback` is set on
+that path.
 
-The hook would go in `set_last_emitted`: on `value == 1`, compare the held
-buttons against `hints_resolved` with the same length-plus-subset rule, and on
-an exact match write the hint's label as `LastAction`. Read-only,
-`resolve_binding` untouched, emitted keys unchanged — invariant 2 survives.
-
-Deferred deliberately, to let the display side settle first. The display side has
-since landed, so this is now tracked as
+Since commit `c1abe56` ("Announce a pressed hint in last_action") the press path
+asks whether the pressed button carries a hint (`hint_label` in
+`src/event_loop/convert_event.rs`, matched against the held buttons with the same
+exact rule) and announces the hint's text as `last_action` on the press
+(`keys_announcement` in `src/machine.rs`). Only hints: a plain base binding still
+announces nothing even with a label. Read-only, `resolve_binding` untouched,
+emitted keys unchanged — invariant 2 survives. This was tracked as
 [deckery-hud#20](https://github.com/Plasma-Deckery/deckery-hud/issues/20).
 
 ## Related open items from the same discussion
@@ -371,18 +381,18 @@ Not part of this design, but decided or deferred alongside it and easy to lose:
   It cannot be a hint — no button emits `KEY_C` — so it would have needed a real
   binding, and the shortcut itself came from a web source that was already wrong
   twice. Both candidate placements were poor: `···` is `BTN_BASE`, which is also
-  the Gaming Mode double-click trigger (`Steam Deck Base.toml:89`), so a double tap
+  the Gaming Mode double-click trigger (`[gaming_mode]` in `Steam Deck Base.toml`), so a double tap
   would toggle Gaming Mode. Not worth a binding.
 - **Closed:** `Ctrl+A`, zoom reset (`Ctrl+0`), and copy/paste are not needed —
   the latter is already covered by `L1-X` / `L1-Y` in the base config.
-- **Untested:** the startup-focus fix (`event_reader.rs:408` one-shot
+- **Untested (at the time):** the startup-focus fix (`event_reader.rs` one-shot
   `update_config()` before the notify loop, plus the load-time push in the KWin
   script) has no regression test.
 - **Closed:** the focus-notification race in `window_changed_loop`
-  ([`event_reader.rs:406`](../src/event_reader.rs)). The waiter used to be
+  (then in `event_reader.rs`). The waiter used to be
   registered only at the *top* of each iteration, so nothing was listening while
   `update_config()` ran — and `notify_focus_change`
-  ([`compositor/mod.rs:52`](../src/compositor/mod.rs)) uses `notify_waiters()`,
+  (`src/compositor/mod.rs`) uses `notify_waiters()`,
   which stores no permit, so a push into that gap was lost outright. The gap
   spanned `registry.resolve()` (full merge plus `resolve_hints`) and
   `write_state()`, i.e. **milliseconds, recurring on every iteration** — not
