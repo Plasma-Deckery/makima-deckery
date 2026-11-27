@@ -11,6 +11,14 @@ forking or building a separate tool, the proof-of-concept flow (a rough PoC in
 an issue or draft PR is enough; the maintainer integrates and reviews it), and
 the license. This file only adds what is specific to this repo.
 
+**Don't like how makima behaves? Make it configurable rather than fork it.**
+Most behaviour here is already driven by TOML (bindings, modes, trackpad
+settings, Gaming Mode) and desktop specifics sit behind adapters. Look for the
+place where your preference would be a new config key, mode or adapter, and
+propose or PoC exactly that, so both behaviours can coexist. The design
+principles behind this are in the main AGENTS.md under *Design philosophy*;
+the conventions below are how they look in this crate.
+
 ## Layout
 
 | Area | Where |
