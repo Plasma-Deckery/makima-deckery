@@ -125,7 +125,7 @@ Files that fail to parse are stored with `config: None`. They appear in `state.j
 | `set_group_enabled(group, bool) -> bool` | `EventReader` IPC | Switch a whole exclusive group on or off (see below) |
 | `snapshot() -> Vec<ConfigSummary>` | `EventReader`, `udev_monitor`, `device_tasks` | For `SetLoadedConfigs` state update |
 | `base_config_error() -> Option<String>` | `udev_monitor`, `main.rs` | First hard parse error, for startup diagnostics |
-| `hint_warnings() -> Vec<String>` | `udev_monitor` | Dead or ambiguous `[hints]`, for the journal |
+| `hint_warnings() -> Vec<String>` | `main.rs` | Dead or ambiguous `[hints]`, for the journal |
 
 ## Usability gate
 
