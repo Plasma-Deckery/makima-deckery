@@ -129,7 +129,7 @@ Files that fail to parse are stored with `config: None`. They appear in `state.j
 
 ## Usability gate
 
-Every query filters entries through the same predicate: the entry must be `enabled`, must have parsed (`config: Some`), and — if it declares `[module] requires_compositor` — that compositor must be the one recorded via `set_compositor()`. The compositor is unknown at load time, which is why it is set separately once `session::set_environment()` has resolved the session.
+Every query filters entries through the same predicate: the entry must be `enabled`, must have parsed (`config: Some`), and — if it declares `[module] requires_compositor` — that compositor must be the one recorded via `set_compositor()`. The compositor is unknown at load time, which is why it is set separately once `session::set_environment()` has resolved the session — from `XDG_CURRENT_DESKTOP` (first supported entry of a list) or, when that is unset, from the running compositor process (`desktop_detect.rs`). The user-facing rules are in deckery's [Configuration](https://plasma-deckery.github.io/deckery/configuration/#plain-modules).
 
 ## resolve() logic
 

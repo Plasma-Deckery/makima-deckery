@@ -43,7 +43,7 @@ distrobox enter deckery -- cargo test
 ## What's different from upstream
 
 - **Bug fixes** — D-Pad remapping, x11rb Wayland crash, evdev reconnect on device error (all submitted as upstream PRs)
-- **Event-driven window focus** — KWin D-Bus script replaces `kdotool` subprocess spawning; no polling, no latency
+- **Event-driven window focus** — KWin D-Bus script on KDE, Hyprland's event socket (`$XDG_RUNTIME_DIR/hypr/…`, `/tmp/hypr` on older releases) on Hyprland; no polling, no latency. sway and niri are polled. The desktop comes from the session's `XDG_CURRENT_DESKTOP` (the unit no longer hard-codes it), or from the running compositor process (`src/desktop_detect.rs`)
 - **Per-app configs with inheritance** — app overrides only declare what differs; base config is merged at runtime
 - **Binding attributes** — `label`, `note`, `silent`, `haptic`, `no_pause` and `while_gaming` per binding
 - **Hints** — display-only labels for shortcuts that already fall out of the base config (R5 emits Ctrl, so R5+Up *is* Ctrl+Up) but had no entry anywhere and were therefore invisible in the HUD. A `[hints]` line attaches a name without creating a binding or touching the event path → [docs/hints.md](docs/hints.md)
