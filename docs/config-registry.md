@@ -27,13 +27,13 @@ There is no include list. A plain module applies by existing in a config directo
 # Steam Deck Base.toml — a base config
 [device]
 class = "hid-steam"                       # or "evdev"
-names = ["Steam Deck", "Valve Software"]  # substring-matched against the evdev name
+names = ["Steam Deck", "Valve Software Steam Controller"]  # substring-matched against the evdev name
 ```
 
 ```toml
-# apps/konsole.toml — a conditional module
+# apps/Konsole.toml — a conditional module
 [module]
-match_window_class = "org.kde.konsole"
+match_window_class = ["konsole", "org.kde.konsole"]   # a single string works too
 requires_compositor = "KDE"               # optional gate
 ```
 
@@ -66,14 +66,14 @@ main.rs
   → udev_monitor::start_monitoring_udev(registry, ..., ipc_tx)
       → session::set_environment()        // what session are we in
       → registry.set_compositor(...)      // once, after the environment is resolved
+      → registry.any_device_matches()     // udev event: is this evdev node one of ours?
       → DeviceSession { registry, environment, ... }   // built once
       → device_tasks::launch_tasks(&session, &mut tasks)   // and on every reinit
           → registry.base_configs()       // declared targets → find matching devices
-          → registry.any_device_matches()  // is this evdev node one of ours?
-          → EventReader { registry, base_name, ... }
+          → EventReader { registry, base_name, ... }   (src/event_loop/)
               → registry.resolve()         // on every config switch
               → registry.window_class_modules()  // for active_client matching
-              → registry.set_enabled()     // on IPC enable/disable
+              → registry.set_enabled() / set_group_enabled()  // on IPC enable/disable
               → registry.snapshot()        // for SetLoadedConfigs state update
 ```
 
@@ -90,10 +90,20 @@ pub struct ConfigError {
 }
 
 pub struct ConfigEntry {
-    pub name:    String,
-    pub config:  Option<Config>,  // None = file could not be parsed
-    pub enabled: bool,            // from preferences.toml, toggled via IPC
-    pub errors:  Vec<ConfigError>,
+    pub name:      String,
+    pub config:    Option<Config>,  // None = file could not be parsed
+    pub from_user: bool,            // read from the user root; first sort key of the merge
+    pub enabled:   bool,            // from preferences.toml, toggled via IPC
+    pub errors:    Vec<ConfigError>,
+}
+
+pub struct ConfigSummary {          // what snapshot() hands to state.json
+    pub name: String,
+    pub kind: &'static str,         // "base" | "app" | "module" | "unknown"
+    pub parent: Option<String>,     // modules: the base the tray nests them under
+    pub exclusive_group: Option<String>,
+    pub enabled: bool,
+    pub errors: Vec<ConfigError>,
 }
 ```
 
@@ -105,41 +115,48 @@ Files that fail to parse are stored with `config: None`. They appear in `state.j
 |---|---|---|
 | `load(roots) -> Arc<Self>` | `main.rs` | Create registry from both roots at startup |
 | `reload()` | `udev_monitor` | In-place update on file-watcher event — activation state is re-read from `preferences.toml` |
+| `start_watcher(...)` | `udev_monitor` | Watch both roots (and `apps/`) for changes |
 | `set_compositor(Option<String>)` | `udev_monitor` | Record the session compositor; gates `requires_compositor` modules |
 | `any_device_matches(evdev_name) -> bool` | `udev_monitor` | Is this evdev node claimed by a base config? |
 | `base_configs() -> Vec<Config>` | `device_tasks` | Declared device targets, plain modules already merged |
 | `window_class_modules() -> Vec<Config>` | `active_client` | Modules that declare a `match_window_class` |
-| `resolve(base_name, client) -> Option<Config>` | `EventReader` | Merged active config for the current window |
-| `set_enabled(name, bool)` | `EventReader` IPC | Toggle config on/off; deactivates exclusive-group siblings and persists to `preferences.toml` |
-| `snapshot() -> Vec<ConfigEntry>` | `EventReader`, `udev_monitor`, `device_tasks` | For `SetLoadedConfigs` state update |
-| `base_config_error() -> Option<String>` | `udev_monitor` | First hard parse error, for startup diagnostics |
+| `resolve(base_name, client) -> Option<Arc<Config>>` | `EventReader` | Merged active config for the current window, memoised |
+| `set_enabled(name, bool) -> bool` | `EventReader` IPC | Toggle config on/off; deactivates exclusive-group siblings and persists to `preferences.toml`. Refuses to disable a base config |
+| `set_group_enabled(group, bool) -> bool` | `EventReader` IPC | Switch a whole exclusive group on or off (see below) |
+| `snapshot() -> Vec<ConfigSummary>` | `EventReader`, `udev_monitor`, `device_tasks` | For `SetLoadedConfigs` state update |
+| `base_config_error() -> Option<String>` | `udev_monitor`, `main.rs` | First hard parse error, for startup diagnostics |
+| `hint_warnings() -> Vec<String>` | `main.rs` | Dead or ambiguous `[hints]`, for the journal |
 
 ## Usability gate
 
-Every query filters entries through the same predicate: the entry must be `enabled`, must have parsed (`config: Some`), and — if it declares `[module] requires_compositor` — that compositor must be the one recorded via `set_compositor()`. The compositor is unknown at load time, which is why it is set separately once `session::set_environment()` has resolved the session.
+Every query filters entries through the same predicate: the entry must be `enabled`, must have parsed (`config: Some`), and — if it declares `[module] requires_compositor` — that compositor must be the one recorded via `set_compositor()`. The compositor is unknown at load time, which is why it is set separately once `session::set_environment()` has resolved the session — from `XDG_CURRENT_DESKTOP` (first supported entry of a list) or, when that is unset, from the running compositor process (`desktop_detect.rs`). The user-facing rules are in deckery's [Configuration](https://plasma-deckery.github.io/deckery/configuration/#plain-modules).
 
 ## resolve() logic
 
 `resolve()` is keyed on the **base config's name**, not on a kernel device name. Device matching happens exactly once, in `device_tasks::launch_tasks()`; `EventReader` carries the resulting config name and passes it back on every switch. Re-deriving the match per keystroke would make the outcome depend on whether the filename happens to resemble the `[device] names` entries.
 
-Merge order, lowest priority first:
+Merge order, lowest priority first — layered by who wrote a file, not by what kind of file it is:
 
-1. **Every usable plain module**, sorted by name. The alphabetically last one outranks the earlier ones.
-2. **The base config** — the usable entry with that name, which must have a `[device]` section.
-3. **The app override** whose `match_window_class` matches the focused window, if there is one.
+1. **Shipped plain modules**, sorted by name. The alphabetically last one outranks the earlier ones.
+2. **The shipped base config** — the usable entry with that name, which must have a `[device]` section.
+3. **The user's own plain modules**, sorted by name.
+4. **The user's own base config**, if the base config itself comes from the user root. Then there is nothing to lift above it, and the user's modules go under it instead: steps 3 and 4 swap.
+5. **The app override** whose `match_window_class` matches the focused window, if there is one.
+
+User modules sit above the shipped base on purpose: the bindings most worth changing (what A does, what the paddles do) are declared in the base config, and a small module should be enough to move one of them.
 
 Returns `None` only when the name identifies no usable base config. There used to be a second reason — a layout with no module covering it — but the layout mechanism came from upstream makima, no shipped config ever used it, and it was removed along with the loop that probed for those empty slots.
 
 Two asymmetries are worth knowing about, since both are load-bearing in `with_modules()`:
 
-- `merge_base()` lets `self` win over its argument, so the module stack is built **back to front** — that is what makes the alphabetically last module outrank the earlier ones.
+- `merge_base()` lets `self` win over its argument, so each module stack (below and above the base) is built **back to front** — that is what makes the alphabetically last module outrank the earlier ones. The stack above the base is merged over it afterwards, and the base's `device`, `aliases` and `module` are copied back onto the result.
 - `merge_base()` treats its argument as the *device-level authority* and copies `gaming_mode_config` from it wholesale. Here the roles are reversed (plain modules describe no hardware), so the base config's Gaming Mode settings are restored after the merge.
 
 ## Exclusive groups
 
 A module can declare `[module] exclusive_group = "name"`. Enabling one member switches its siblings off inside the same `set_enabled()` call, so there is never a moment in which two members are both live and the tray does not have to send the deactivations itself.
 
-`apply_preferences()` guarantees the other half: after every load, each group has exactly one enabled member — unless the group as a whole is switched off, in which case it has none. The stored choice wins; if there is none — a fresh install — or it names a module that has since been removed or fails to parse, the alphabetically first usable member is picked. There is deliberately **no `default = true` flag**: two files could both claim it, and the file that shipped the default could not be told from the user's choice. Shipped groups are instead named so the intended default sorts first.
+`apply_preferences()` guarantees the other half: after every load, each group has exactly one enabled member — unless the group as a whole is switched off, in which case it has none. The stored choice wins; if there is none — a fresh install — or it names a module that has since been removed or fails to parse, the alphabetically first usable member is picked. There is deliberately **no `default = true` flag**: two files could both claim it, and the file that shipped the default could not be told from the user's choice. Instead the shipped configs carry a `preferences.toml` that names each group's default (`kde-desktop-layout = "KDE Desktop Layout Horizontal"`). makima copies it into the user root once, on the first start without one (`preferences.rs`), so it works the same for RPM and source installs. The alphabetical fallback only applies when no choice is recorded at all.
 
 ### Switching a whole group off
 
@@ -189,32 +206,43 @@ Configs that fail to parse:
 
 Plain modules all stack onto the same base config, so two of them binding the same button is a config bug: one silently wins and the other's binding is never reachable. There is deliberately **no priority field** to resolve this — a priority field would make the collision legitimate and hide the mistake instead of showing it.
 
-Instead `report_binding_conflicts()` runs once after loading, walks the modules in name order, and for each one compares its bound `(trigger, combo)` pairs against every module that comes before it. An overlap produces a `warning` on the module that *wins*, naming the one it shadows. The warning reaches `state.json`, so the tray shows the config yellow rather than the collision being visible only in the journal.
+Instead `report_binding_conflicts()` runs once after loading, walks the modules in merge order (shipped before user, then by name), and for each one compares its bound `(trigger, combo)` pairs against every module that comes before it. An overlap produces a `warning` on the module that *wins*, naming the one it shadows. The warning reaches `state.json`, so the tray shows the config yellow rather than the collision being visible only in the journal.
 
-Modules gated to different compositors are excluded: `KDE Desktop` and `Hyprland Desktop` never load together, so binding the same button in both is the intended translation of one gesture, not a conflict. Base configs and app overrides are excluded too — they are *meant* to override the modules under them.
+Exempt, because they are not accidents:
+
+- modules gated to different compositors — `KDE Desktop` and `Hyprland Desktop` never load together;
+- members of the same exclusive group — they are never live together;
+- a user module beating a shipped one — that is the supported way to change a single binding;
+- base configs and app overrides — they are *meant* to override the modules under them.
+
+`report_device_conflicts()` does the same for base configs: two `[device]` declarations that can claim the same controller get a warning, because which one drives it would come down to `HashMap` order.
 
 ## IPC socket architecture
 
-The IPC socket (`$XDG_RUNTIME_DIR/makima-control.sock`) is bound once in `main.rs` and broadcast via `tokio::sync::broadcast::Sender<String>` to all active `EventReader` instances. Each reader has its own `ipc_command_loop(rx)` that reads from the broadcast receiver.
+The IPC socket (`$XDG_RUNTIME_DIR/makima-control.sock`) is bound once in `main.rs` and broadcast via `tokio::sync::broadcast::Sender<String>` to all active `EventReader` instances. Each reader has its own IPC loop (`src/event_loop/ipc.rs`) that reads from the broadcast receiver.
 
 This replaces the old design where `EventReader` bound the socket itself — which caused a silent socket takeover bug in multi-device setups (the second reader stole the socket from the first, leaving the first device unable to receive IPC commands).
 
 ## state.json output
 
-Names are plain filenames — there is no naming convention to decode.
+Names are plain filenames — there is no naming convention to decode. Order is not defined.
 
 ```json
 "configs": [
-  { "name": "Steam Deck",   "enabled": true,  "status": "ok",    "errors": [] },
-  { "name": "firefox",      "enabled": true,  "status": "ok",    "errors": [] },
-  { "name": "kde-gestures", "enabled": true,  "status": "ok",    "errors": [] },
-  { "name": "KDE Desktop Layout", "enabled": true, "status": "ok",
-    "exclusive_group": "kde-desktop-layout", "errors": [] },
-  { "name": "broken",       "enabled": false, "status": "error",
+  { "name": "Steam Deck Base", "kind": "base",   "parent": null, "exclusive_group": null,
+    "enabled": true,  "status": "ok", "errors": [] },
+  { "name": "Firefox",         "kind": "app",    "parent": null, "exclusive_group": null,
+    "enabled": true,  "status": "ok", "errors": [] },
+  { "name": "KDE Desktop",     "kind": "module", "parent": "Steam Deck Base", "exclusive_group": null,
+    "enabled": true,  "status": "ok", "errors": [] },
+  { "name": "KDE Desktop Layout Horizontal", "kind": "module", "parent": "Steam Deck Base",
+    "exclusive_group": "kde-desktop-layout", "enabled": true, "status": "ok", "errors": [] },
+  { "name": "broken",          "kind": "unknown", "parent": null, "exclusive_group": null,
+    "enabled": false, "status": "error",
     "errors": [{ "severity": "error", "message": "TOML parse error at line 5: ..." }] }
 ]
 ```
 
 ## Tests
 
-`src/config_registry_tests.rs` covers: `any_device_matches`, `base_configs`, `window_class_modules`, `requires_compositor` gating, automatic module merging (merge order and Gaming Mode preservation), binding-conflict warnings, two-root discovery and override, exclusive groups (sibling deactivation, default and fallback selection, persistence), `resolve` (keyed on config name, window-class match, disabled entry filtered, no base config), `set_enabled`, `snapshot`, and `base_config_error`.
+`src/config_registry_tests/` (`enabling.rs`, `files.rs`, `lookup.rs`, `merging.rs`, `resolve.rs`) covers: `any_device_matches`, `base_configs`, `window_class_modules`, `requires_compositor` gating, automatic module merging (merge order and Gaming Mode preservation), binding-conflict warnings, two-root discovery and override, exclusive groups (sibling deactivation, default and fallback selection, persistence), `resolve` (keyed on config name, window-class match, disabled entry filtered, no base config), `set_enabled`, `snapshot`, and `base_config_error`.
