@@ -60,7 +60,7 @@ Where the tests are:
   `#[path = "…_tests.rs"] mod tests;`. Larger suites are split by area into a
   directory: `machine_tests/`, `config_registry_tests/`, `state_export_tests/`.
 - **End-to-end tests** in `src/event_loop/tests/` drive the production reader:
-  Steam Deck input in through its channel, the real read loop, IPC loop and
+  Steam Deck input in through its channel, the real read loop, control-socket commands and
   Gaming Mode setter, configs loaded through `ConfigRegistry::load` from a
   scratch directory, and a `Tap` as the only output. No `/dev/uinput`, no
   session, no state file. A stuck key or a modifier that never lets go comes

@@ -63,7 +63,10 @@ main.rs
   → ConfigRoots::resolve()               // system + user config directory
   → ConfigRegistry::load(roots)          // read disk, parse, validate
   → Arc<ConfigRegistry>                  // shared via clone — one instance
-  → udev_monitor::start_monitoring_udev(registry, ..., ipc_tx)
+  → control_socket::serve(Control { session, switches, registry, state_tx })   // spawned
+      → registry.set_enabled() / set_group_enabled()   // `config` and `config group` commands
+      → registry.snapshot()               // for SetLoadedConfigs state update
+  → udev_monitor::start_monitoring_udev(registry, ..., override_session, device_requests, switches)
       → session::set_environment()        // what session are we in
       → registry.set_compositor(...)      // once, after the environment is resolved
       → registry.any_device_matches()     // udev event: is this evdev node one of ours?
@@ -73,8 +76,6 @@ main.rs
           → EventReader { registry, base_name, ... }   (src/event_loop/)
               → registry.resolve()         // on every config switch
               → registry.window_class_modules()  // for active_client matching
-              → registry.set_enabled() / set_group_enabled()  // on IPC enable/disable
-              → registry.snapshot()        // for SetLoadedConfigs state update
 ```
 
 Configs are stored **unmerged** — exactly as they appear on disk. `resolve()` merges the layers at the point of use. Enabling or disabling a config takes effect on the next key press without any reload.
@@ -121,9 +122,9 @@ Files that fail to parse are stored with `config: None`. They appear in `state.j
 | `base_configs() -> Vec<Config>` | `device_tasks` | Declared device targets, plain modules already merged |
 | `window_class_modules() -> Vec<Config>` | `active_client` | Modules that declare a `match_window_class` |
 | `resolve(base_name, client) -> Option<Arc<Config>>` | `EventReader` | Merged active config for the current window, memoised |
-| `set_enabled(name, bool) -> bool` | `EventReader` IPC | Toggle config on/off; deactivates exclusive-group siblings and persists to `preferences.toml`. Refuses to disable a base config |
-| `set_group_enabled(group, bool) -> bool` | `EventReader` IPC | Switch a whole exclusive group on or off (see below) |
-| `snapshot() -> Vec<ConfigSummary>` | `EventReader`, `udev_monitor`, `device_tasks` | For `SetLoadedConfigs` state update |
+| `set_enabled(name, bool) -> bool` | `control_socket` | Toggle config on/off; deactivates exclusive-group siblings and persists to `preferences.toml`. Refuses to disable a base config |
+| `set_group_enabled(group, bool) -> bool` | `control_socket` | Switch a whole exclusive group on or off (see below) |
+| `snapshot() -> Vec<ConfigSummary>` | `main.rs`, `control_socket`, `udev_monitor` | For `SetLoadedConfigs` state update |
 | `base_config_error() -> Option<String>` | `udev_monitor`, `main.rs` | First hard parse error, for startup diagnostics |
 | `hint_warnings() -> Vec<String>` | `main.rs` | Dead or ambiguous `[hints]`, for the journal |
 
@@ -219,9 +220,11 @@ Exempt, because they are not accidents:
 
 ## IPC socket architecture
 
-The IPC socket (`$XDG_RUNTIME_DIR/makima-control.sock`) is bound once in `main.rs` and broadcast via `tokio::sync::broadcast::Sender<String>` to all active `EventReader` instances. Each reader has its own IPC loop (`src/event_loop/ipc.rs`) that reads from the broadcast receiver.
+The IPC socket (`$XDG_RUNTIME_DIR/makima-control.sock`) is bound once, by `control_socket::serve`, which `main.rs` spawns. It reads one line per connection, parses it with `event_loop::ipc::parse` and carries it out there and then. Nothing is broadcast to the readers: every command acts on something that belongs to the process, namely the registry (`config`, `config group`), the switches in `process_switches.rs` (pause, Gaming Mode requests, analog export), or the override session. A reader learns of a change through those, including one made while it did not exist.
 
-This replaces the old design where `EventReader` bound the socket itself — which caused a silent socket takeover bug in multi-device setups (the second reader stole the socket from the first, leaving the first device unable to receive IPC commands).
+So a rebuild of the device tasks, which has no readers for a moment, cannot swallow a command, and neither can a controller that is not connected. Binding the socket once per process also keeps a second reader from taking it over from the first, as happened when `EventReader` bound it itself.
+
+An override session's layer is kept in the registry as well (`set_override()`): `resolve()` and `base_configs()` lay it over what they return, above the focused app's override. A new layer is validated against `base_configs_without_override()`.
 
 ## state.json output
 
