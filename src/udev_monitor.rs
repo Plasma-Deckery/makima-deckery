@@ -4,12 +4,21 @@ use crate::device_tasks::{self, DeviceSession};
 use crate::session::{Client, Server};
 use crate::state_writer::{StateWriterHandle, StateCommand, AppLifecycle};
 use crate::virtual_devices::VirtualDevices;
+use crate::override_session::{DeviceRequest, OverrideSession};
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 
-pub async fn start_monitoring_udev(registry: Arc<ConfigRegistry>, mut tasks: Vec<JoinHandle<()>>, gaming_mode: Arc<Mutex<bool>>, state_tx: StateWriterHandle, ipc_tx: broadcast::Sender<String>) {
+pub async fn start_monitoring_udev(
+    registry: Arc<ConfigRegistry>,
+    mut tasks: Vec<JoinHandle<()>>,
+    gaming_mode: Arc<Mutex<bool>>,
+    state_tx: StateWriterHandle,
+    override_session: Arc<OverrideSession>,
+    mut device_requests: tokio::sync::mpsc::UnboundedReceiver<DeviceRequest>,
+    switches: crate::process_switches::Switches,
+) {
     let environment = crate::session::set_environment();
     // Modules gated by `[module] requires_compositor` can only be judged once
     // the session environment is known, which is later than registry load time.
@@ -96,10 +105,10 @@ pub async fn start_monitoring_udev(registry: Arc<ConfigRegistry>, mut tasks: Vec
         window_changed,
         gaming_mode,
         state_tx:            state_tx.clone(),
-        ipc_tx,
         virt_dev:            virt_dev.clone(),
         game_focus,
-        analog_state_export: Arc::new(Mutex::new(false)),
+        switches,
+        override_session:    override_session.clone(),
     };
 
     let mut prev_modifiers = device_tasks::launch_tasks(&session, &mut tasks).await;
@@ -124,13 +133,7 @@ pub async fn start_monitoring_udev(registry: Arc<ConfigRegistry>, mut tasks: Vec
                 if let Some(Ok(event)) = event {
                     if is_mapped(&event.device(), &registry) {
                         println!("---------------------\n\nReinitializing...\n");
-                        let _ = state_tx.try_send(StateCommand::SetLifecycle(AppLifecycle::Reinitializing));
-                        device_tasks::release_held_modifiers(&virt_dev, &prev_modifiers).await;
-                        for task in &tasks {
-                            task.abort();
-                        }
-                        tasks.clear();
-                        prev_modifiers = device_tasks::launch_tasks(&session, &mut tasks).await;
+                        rebuild(&session, &mut tasks, &mut prev_modifiers, None).await;
                     }
                 }
             }
@@ -139,28 +142,61 @@ pub async fn start_monitoring_udev(registry: Arc<ConfigRegistry>, mut tasks: Vec
                 // controller's reconnecting task). Restart input tasks — the output
                 // layer (virt_dev) is preserved across reinits.
                 println!("---------------------\n\nDevice error detected, reinitializing...\n");
-                let _ = state_tx.try_send(StateCommand::SetLifecycle(AppLifecycle::Reinitializing));
-                device_tasks::release_held_modifiers(&virt_dev, &prev_modifiers).await;
-                for task in &tasks {
-                    task.abort();
-                }
-                tasks.clear();
-                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-                prev_modifiers = device_tasks::launch_tasks(&session, &mut tasks).await;
+                rebuild(&session, &mut tasks, &mut prev_modifiers, Some(DEVICE_ERROR_PAUSE)).await;
             }
             Some(_) = config_rx.recv() => {
                 settle_config_changes(&mut config_rx).await;
+                // Held back while an override session is open. Its end reads
+                // the files again anyway, which applies this change then.
+                if override_session.defers_file_reload() {
+                    continue;
+                }
                 println!("---------------------\n\nConfig changed, reloading...\n");
                 reload_configs(&registry, &state_tx);
-                device_tasks::release_held_modifiers(&virt_dev, &prev_modifiers).await;
-                for task in &tasks {
-                    task.abort();
+                rebuild(&session, &mut tasks, &mut prev_modifiers, None).await;
+            }
+            Some(request) = device_requests.recv() => {
+                // The override session changed something a device session
+                // only reads at its start, or ended: rebuild the device tasks
+                // the way a config reload does, reading the files first when
+                // the session is over.
+                println!("---------------------\n\nOverride session: {request:?}, reinitializing...\n");
+                if request == DeviceRequest::Reload {
+                    reload_configs(&registry, &state_tx);
                 }
-                tasks.clear();
-                prev_modifiers = device_tasks::launch_tasks(&session, &mut tasks).await;
+                rebuild(&session, &mut tasks, &mut prev_modifiers, None).await;
             }
         }
     }
+}
+
+/// How long a device that just failed is left alone before it is opened again.
+const DEVICE_ERROR_PAUSE: tokio::time::Duration = tokio::time::Duration::from_millis(500);
+
+/// Tear the device tasks down and start them again from the registry as it
+/// stands: the one sequence behind every reinit — a udev event, a device
+/// error, a config reload, an override session's request.
+///
+/// The tray is told first, then every modifier output key still held is
+/// released on the virtual devices (they survive the rebuild, so the release
+/// lands where the press did), then the tasks go and new ones start. `pause`
+/// waits between the two, for a device that has just failed.
+async fn rebuild(
+    session: &DeviceSession,
+    tasks: &mut Vec<JoinHandle<()>>,
+    prev_modifiers: &mut Arc<Mutex<Vec<crate::config::Event>>>,
+    pause: Option<tokio::time::Duration>,
+) {
+    let _ = session.state_tx.try_send(StateCommand::SetLifecycle(AppLifecycle::Reinitializing));
+    device_tasks::release_held_modifiers(&session.virt_dev, prev_modifiers).await;
+    for task in tasks.iter() {
+        task.abort();
+    }
+    tasks.clear();
+    if let Some(pause) = pause {
+        tokio::time::sleep(pause).await;
+    }
+    *prev_modifiers = device_tasks::launch_tasks(session, tasks).await;
 }
 
 /// How long a config change is left to settle before it is read.

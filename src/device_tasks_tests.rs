@@ -6,8 +6,10 @@ use crate::virtual_devices::VirtualDevices;
 /// A session with nothing in it: no configs, no devices, no display server.
 /// Enough to drive launch_tasks, which is what these tests are about.
 fn empty_session(state_tx: StateWriterHandle) -> DeviceSession {
+    let registry = ConfigRegistry::empty();
     DeviceSession {
-        registry:            ConfigRegistry::empty(),
+        override_session:    crate::override_session::OverrideSession::new(registry.clone()).0,
+        registry,
         environment:         Environment {
             user: Ok("test".to_string()),
             sudo_user: Err(std::env::VarError::NotPresent),
@@ -18,10 +20,9 @@ fn empty_session(state_tx: StateWriterHandle) -> DeviceSession {
         window_changed:      Arc::new(Notify::new()),
         gaming_mode:         Arc::new(Mutex::new(false)),
         state_tx,
-        ipc_tx:              tokio::sync::broadcast::channel(1).0,
         game_focus:          tokio::sync::watch::channel(Default::default()).1,
         virt_dev:            Arc::new(Mutex::new(VirtualDevices::new())),
-        analog_state_export: Arc::new(Mutex::new(false)),
+        switches:            Default::default(),
     }
 }
 

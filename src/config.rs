@@ -36,6 +36,12 @@ pub struct TrackpadSideConfig {
     /// Raw `[trackpad.left.kde]` / `[trackpad.right.kde]` sub-table, handed
     /// unparsed to `kde_input_defaults`. Empty table when absent.
     pub kde_config: toml::Value,
+    /// `click = false`: the pad's physical click sends no `BTN_LEFT` and plays
+    /// no click haptic, whatever the mode. Movement is untouched. A Core key
+    /// like `click_pressure`, because it means the same in every mode — but
+    /// unlike that one it touches no firmware: it is an output gate in the
+    /// handler, so it can be switched on and off again freely. Default true.
+    pub click: bool,
 }
 
 impl TrackpadSideConfig {
@@ -54,6 +60,7 @@ impl Default for TrackpadSideConfig {
             click_pressure: None,
             handler_config: toml::Value::Table(toml::value::Table::new()),
             kde_config: toml::Value::Table(toml::value::Table::new()),
+            click: true,
         }
     }
 }
@@ -93,6 +100,43 @@ impl Default for TrackpadConfig {
     }
 }
 
+impl TrackpadConfig {
+    /// Build the trackpad config from its `[trackpad]` table. A value Core
+    /// cannot use is reported in `problems`, not logged — see
+    /// `parse_raw_config`.
+    pub fn from_raw(raw: RawTrackpadConfig, problems: &mut Vec<String>) -> Self {
+        TrackpadConfig {
+            left: parse_trackpad_side("left", raw.left.as_ref(), problems),
+            right: parse_trackpad_side("right", raw.right.as_ref(), problems),
+            combined_gesture_device: raw.combined_gesture_device.unwrap_or(false),
+            gesture_kde_config: raw.gestures.as_ref()
+                .and_then(|v| v.get("kde"))
+                .cloned()
+                .unwrap_or_else(|| toml::Value::Table(toml::value::Table::new())),
+            gesture_handler_config: raw.gestures
+                .unwrap_or_else(|| toml::Value::Table(toml::value::Table::new())),
+        }
+    }
+
+    /// The `[trackpad]` table this config reads back from, so a change can be
+    /// laid over it in source form and parsed again by `from_raw`.
+    ///
+    /// Each side's handler table already holds the whole side as written,
+    /// `mode`, `click_pressure` and `kde` included, and the gestures table holds
+    /// its `kde` part, so nothing is lost on the way round. A side that was
+    /// never written comes back as an empty table, which parses as `disabled`
+    /// exactly like the absent one did.
+    pub fn to_raw_value(&self) -> toml::Value {
+        let mut table = toml::value::Table::new();
+        table.insert("left".into(), self.left.handler_config.clone());
+        table.insert("right".into(), self.right.handler_config.clone());
+        table.insert("combined_gesture_device".into(),
+            toml::Value::Boolean(self.combined_gesture_device));
+        table.insert("gestures".into(), self.gesture_handler_config.clone());
+        toml::Value::Table(table)
+    }
+}
+
 // ── Raw deserialization types ─────────────────────────────────────────────────
 
 #[derive(serde::Deserialize, Default, Debug, Clone)]
@@ -104,7 +148,20 @@ pub struct RawTrackpadConfig {
     pub gestures: Option<toml::Value>,
 }
 
-fn parse_trackpad_side(raw: Option<&toml::Value>) -> TrackpadSideConfig {
+/// A pad table's `click` switch: absent is on, `true`/`false` as written,
+/// anything else reported and left on.
+fn parse_click(side: &str, value: Option<&toml::Value>, problems: &mut Vec<String>) -> bool {
+    match value {
+        None => true,
+        Some(toml::Value::Boolean(on)) => *on,
+        Some(other) => {
+            problems.push(format!("trackpad.{side}.click: {other} is not true or false"));
+            true
+        }
+    }
+}
+
+fn parse_trackpad_side(side: &str, raw: Option<&toml::Value>, problems: &mut Vec<String>) -> TrackpadSideConfig {
     if let Some(toml::Value::Table(t)) = raw {
         let mode = t.get("mode")
             .and_then(|v| v.as_str())
@@ -121,6 +178,7 @@ fn parse_trackpad_side(raw: Option<&toml::Value>) -> TrackpadSideConfig {
             click_pressure,
             handler_config: toml::Value::Table(t.clone()),
             kde_config,
+            click: parse_click(side, t.get("click"), problems),
         }
     } else {
         TrackpadSideConfig::default()
@@ -479,6 +537,9 @@ pub struct Hint {
     /// left — and without it a base-config hint would report the active app as
     /// its origin and render as an app-specific override everywhere.
     pub from_override: bool,
+    /// True when the source line was set by an override session's layer. Same
+    /// reason as `from_override`, one layer further up; it wins over it.
+    pub from_layer: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -503,6 +564,11 @@ pub struct RawDoubleclickTrigger {
     /// Absent → 400.
     pub ms: Option<u64>,
 }
+
+/// How far apart two presses may be to count as a double-click, when the
+/// `[gaming_mode] trigger` does not say. The override session's emergency
+/// exit uses the same window.
+pub const DEFAULT_DOUBLE_CLICK_MS: u64 = 400;
 
 /// Parsed double-click trigger, ready for use at runtime.
 #[derive(Debug, Clone)]
@@ -576,7 +642,7 @@ impl Default for GamingModeConfig {
             },
         ]);
         GamingModeConfig {
-            trigger: Some(DoubleclickTrigger { key: Key::BTN_BASE, ms: 400 }),
+            trigger: Some(DoubleclickTrigger { key: Key::BTN_BASE, ms: DEFAULT_DOUBLE_CLICK_MS }),
             haptic_on:  default_chain.clone(),
             haptic_off: default_chain,
             auto_detect_steam_games: true,
@@ -595,7 +661,7 @@ impl GamingModeConfig {
             None => Self::default().trigger,
             Some(ref t) if t.key == "disabled" => None,
             Some(ref t) => match Key::from_str(resolve_alias(&t.key, aliases)) {
-                Ok(key) => Some(DoubleclickTrigger { key, ms: t.ms.unwrap_or(400) }),
+                Ok(key) => Some(DoubleclickTrigger { key, ms: t.ms.unwrap_or(DEFAULT_DOUBLE_CLICK_MS) }),
                 Err(_) => {
                     eprintln!(
                         "[makima] WARNING: unknown gaming_mode trigger key {:?} — trigger disabled",
@@ -679,6 +745,11 @@ pub struct Config {
     /// Some(overrides) for app-specific configs — used by state_export
     /// to distinguish "came from override" vs "inherited from base".
     pub override_bindings: Option<Bindings>,
+    /// The bindings an override session's layer set, as the layer wrote them.
+    /// Some only on a config the layer lies over — see
+    /// `override_session::Layer::apply` — and read by `state_export`, which
+    /// reports these with their own origin instead of the file's they shadow.
+    pub layer_bindings: Option<Bindings>,
     pub settings: HashMap<String, String>,
     pub mapped_modifiers: MappedModifiers,
     /// Trackpad configuration parsed from `[trackpad.left]` / `[trackpad.right]`.
@@ -711,7 +782,58 @@ impl Config {
             .map_err(|e| format!("Cannot read {:?}: {}", file, e))?;
         let raw: RawConfig = toml::from_str(&content)
             .map_err(|e| format!("TOML error in {:?}: {}", file_name, e))?;
-        Ok(Self::from_raw(raw, file_name, aliases))
+        // A file keeps what it can: every problem is logged here, and the
+        // rest of the file still applies.
+        let mut problems = Vec::new();
+        let config = Self::from_raw(raw, file_name, aliases, &mut problems);
+        for problem in &problems {
+            eprintln!("[makima] WARNING: config {:?}: {problem} — ignored", config.name);
+        }
+        Ok(config)
+    }
+
+    /// Parse a config held as a TOML value rather than a file, through the
+    /// same deserialisation and the same `from_raw` a file goes through.
+    ///
+    /// Returns the config and what the parser had to skip — a binding naming
+    /// an unknown button, a movement that is no movement. A file shrugs those
+    /// off with a warning; a caller that must apply all or nothing (the
+    /// override session) treats them as errors.
+    pub fn from_toml_value(
+        value: toml::Value,
+        file_name: String,
+        aliases: &HashMap<String, String>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let raw: RawConfig = value.try_into()
+            .map_err(|e: toml::de::Error| e.to_string())?;
+        let mut problems = Vec::new();
+        let config = Self::from_raw(raw, file_name, aliases, &mut problems);
+        Ok((config, problems))
+    }
+
+    /// This config with every binding taken out: what an override session's
+    /// `clear` starts from.
+    ///
+    /// Settings, trackpads, Gaming Mode and what the config *is* stay. The
+    /// custom modifiers go with the bindings that registered them, except the
+    /// ones the settings declare, which `parse_raw_config` would register
+    /// with no binding at all — so a cleared config holds exactly the
+    /// modifiers an empty file with the same settings would.
+    pub fn without_bindings(&self) -> Self {
+        let mut cleared = self.clone();
+        cleared.bindings = Bindings::default();
+        cleared.override_bindings = None;
+        // Already reported when this config was parsed.
+        let mut custom = settings_modifiers(&self.settings, &self.aliases, &mut Vec::new());
+        custom.sort();
+        custom.dedup();
+        cleared.mapped_modifiers.custom = custom;
+        let mut all = cleared.mapped_modifiers.default.clone();
+        all.extend(cleared.mapped_modifiers.custom.clone());
+        all.sort();
+        all.dedup();
+        cleared.mapped_modifiers.all = all;
+        cleared
     }
 
     /// Read only the `[device] aliases` table from a config file. Used by the
@@ -743,23 +865,14 @@ impl Config {
         raw_config: RawConfig,
         file_name: String,
         aliases: &HashMap<String, String>,
+        problems: &mut Vec<String>,
     ) -> Self {
         let raw_trackpad    = raw_config.trackpad.clone();
         let raw_gaming_mode = raw_config.gaming_mode.clone();
         let raw_device      = raw_config.device.clone();
         let raw_module      = raw_config.module.clone();
-        let (bindings, settings, mapped_modifiers) = parse_raw_config(raw_config, aliases);
-        let trackpad = TrackpadConfig {
-            left: parse_trackpad_side(raw_trackpad.left.as_ref()),
-            right: parse_trackpad_side(raw_trackpad.right.as_ref()),
-            combined_gesture_device: raw_trackpad.combined_gesture_device.unwrap_or(false),
-            gesture_kde_config: raw_trackpad.gestures.as_ref()
-                .and_then(|v| v.get("kde"))
-                .cloned()
-                .unwrap_or_else(|| toml::Value::Table(toml::value::Table::new())),
-            gesture_handler_config: raw_trackpad.gestures
-                .unwrap_or_else(|| toml::Value::Table(toml::value::Table::new())),
-        };
+        let (bindings, settings, mapped_modifiers) = parse_raw_config(raw_config, aliases, problems);
+        let trackpad = TrackpadConfig::from_raw(raw_trackpad, problems);
         let gaming_mode_config = GamingModeConfig::from_raw(raw_gaming_mode, aliases);
         let device = raw_device.map(|d| DeviceDeclaration {
             class: if d.class == "hid-steam" { DeviceClass::HidSteam } else { DeviceClass::Evdev },
@@ -774,6 +887,7 @@ impl Config {
             name: file_name,
             bindings,
             override_bindings: None,
+            layer_bindings: None,
             settings,
             mapped_modifiers,
             trackpad,
@@ -789,6 +903,7 @@ impl Config {
             name: file_name,
             bindings: Default::default(),
             override_bindings: None,
+            layer_bindings: None,
             settings: Default::default(),
             mapped_modifiers: Default::default(),
             trackpad: Default::default(),
@@ -1013,6 +1128,7 @@ impl Config {
             // "label without a binding" — not a malformed combo.
             let (mods_str, trigger_str) = raw.rsplit_once('-').unwrap_or(("", raw.as_str()));
             let from_override = override_hints.map_or(false, |h| h.contains_key(raw));
+            let from_layer = self.layer_bindings.as_ref().is_some_and(|l| l.hints.contains_key(raw));
 
             // Modifier side: build every combination the segments can stand for.
             // Several buttons emitting the same key multiply the combinations.
@@ -1098,23 +1214,13 @@ impl Config {
                     claimed_by.insert(resolved_key.clone(), raw);
                     self.bindings.hints_resolved.insert(
                         resolved_key,
-                        Hint { label: label.clone(), from_override },
+                        Hint { label: label.clone(), from_override, from_layer },
                     );
                 }
             }
         }
         warnings
     }
-}
-
-/// Parse a single event name like "BTN_MODE" or "LSTICK_UP" into an Event.
-/// Returns None and logs a warning if the name is not recognized.
-pub fn parse_event_name(name: &str) -> Option<Event> {
-    let event = event_from_name(name);
-    if event.is_none() {
-        eprintln!("[makima] WARNING: unknown binding name {:?} — skipping (typo in config?)", name);
-    }
-    event
 }
 
 /// Resolve a name to its event without logging. The alias table is checked with
@@ -1145,7 +1251,7 @@ fn parse_binding_input(
         let str_modifiers: Vec<&str> = mods_str.split('-').collect();
         let mut modifiers: Vec<Event> = Vec::new();
         for m in str_modifiers.iter().filter(|&&m| !m.is_empty()) {
-            match parse_event_name(resolve_alias(m, aliases)) {
+            match event_from_name(resolve_alias(m, aliases)) {
                 Some(event) => modifiers.push(event),
                 // Dropping just the modifier would leave the binding firing
                 // unmodified, so `L1-A` would quietly hijack a bare A press.
@@ -1163,15 +1269,21 @@ fn parse_binding_input(
         if str_modifiers.first().map(|s| s.is_empty()).unwrap_or(false) {
             modifiers.push(Event::Hold);
         }
-        (parse_event_name(resolve_alias(event_str, aliases)), modifiers)
+        (event_from_name(resolve_alias(event_str, aliases)), modifiers)
     } else {
-        (parse_event_name(resolve_alias(input, aliases)), Vec::new())
+        (event_from_name(resolve_alias(input, aliases)), Vec::new())
     }
 }
 
+/// `problems` gets one line for every binding that had to be skipped, led by
+/// where it is written in the dotted form an override path uses
+/// (`remap.L1-X: …`). Nothing here logs: a file's caller logs the problems
+/// (`try_from_file`), and an override that is refused over them must not
+/// leave warnings in the journal that read as if it had been applied.
 fn parse_raw_config(
     raw_config: RawConfig,
     aliases: &HashMap<String, String>,
+    problems: &mut Vec<String>,
 ) -> (Bindings, HashMap<String, String>, MappedModifiers) {
     let remap: HashMap<String, RemapValue> = raw_config.remap;
     let commands: HashMap<String, CommandValue> = raw_config.commands;
@@ -1192,22 +1304,17 @@ fn parse_raw_config(
         custom: Vec::new(),
         all: Vec::new(),
     };
-    let custom_modifiers: Vec<Event> = parse_modifiers(&settings, "CUSTOM_MODIFIERS", aliases);
-    let lstick_activation_modifiers: Vec<Event> =
-        parse_modifiers(&settings, "LSTICK_ACTIVATION_MODIFIERS", aliases);
-    let rstick_activation_modifiers: Vec<Event> =
-        parse_modifiers(&settings, "RSTICK_ACTIVATION_MODIFIERS", aliases);
-
-    mapped_modifiers.custom.extend(custom_modifiers);
-    mapped_modifiers.custom.extend(lstick_activation_modifiers);
-    mapped_modifiers.custom.extend(rstick_activation_modifiers);
+    mapped_modifiers.custom.extend(settings_modifiers(&settings, aliases, problems));
 
     for (input, value) in remap {
         let (output, np, wg, lbl, sl, hp, nt) = match value {
             RemapValue::Simple(keys) => (keys, false, false, None, false, None, None),
             RemapValue::WithAttrs { keys, no_pause, while_gaming, label, silent, haptic, note } => (keys, no_pause, while_gaming, label, silent, haptic, note),
         };
-        let (Some(evt), modifiers) = parse_binding_input(&input, &mut mapped_modifiers, aliases) else { continue; };
+        let (Some(evt), modifiers) = parse_binding_input(&input, &mut mapped_modifiers, aliases) else {
+            problems.push(format!("remap.{input}: names an unknown button"));
+            continue;
+        };
         if np { bindings.no_pause.insert((evt, modifiers.clone())); }
         if wg { bindings.while_gaming.insert((evt, modifiers.clone())); }
         if let Some(l) = lbl { bindings.labels.insert((evt, modifiers.clone()), l); }
@@ -1222,7 +1329,10 @@ fn parse_raw_config(
             CommandValue::Simple(cmds) => (cmds, false, false, None, false, None, None),
             CommandValue::WithAttrs { run, no_pause, while_gaming, label, silent, haptic, note } => (run, no_pause, while_gaming, label, silent, haptic, note),
         };
-        let (Some(evt), modifiers) = parse_binding_input(&input, &mut mapped_modifiers, aliases) else { continue; };
+        let (Some(evt), modifiers) = parse_binding_input(&input, &mut mapped_modifiers, aliases) else {
+            problems.push(format!("commands.{input}: names an unknown button"));
+            continue;
+        };
         if np { bindings.no_pause.insert((evt, modifiers.clone())); }
         if wg { bindings.while_gaming.insert((evt, modifiers.clone())); }
         if let Some(l) = lbl { bindings.labels.insert((evt, modifiers.clone()), l); }
@@ -1233,8 +1343,17 @@ fn parse_raw_config(
     }
 
     for (input, output) in movements {
-        let rel = Relative::from_str(output.as_str()).expect("Invalid movement in [movements].");
-        let (Some(evt), modifiers) = parse_binding_input(&input, &mut mapped_modifiers, aliases) else { continue; };
+        // Skipped and reported like an unknown button. This used to be an
+        // `expect`, which took the whole process down over one typo — and the
+        // override session parses text that arrives over a socket.
+        let Ok(rel) = Relative::from_str(output.as_str()) else {
+            problems.push(format!("movements.{input}: {output:?} is not a movement"));
+            continue;
+        };
+        let (Some(evt), modifiers) = parse_binding_input(&input, &mut mapped_modifiers, aliases) else {
+            problems.push(format!("movements.{input}: names an unknown button"));
+            continue;
+        };
         bindings.movements.entry(evt).or_default().insert(modifiers, rel);
     }
 
@@ -1256,6 +1375,28 @@ fn parse_raw_config(
     (bindings, settings, mapped_modifiers)
 }
 
+/// The custom modifiers the settings declare on their own, with no binding:
+/// `CUSTOM_MODIFIERS` and the two stick activation lists.
+///
+/// A name that is no button is left out and reported in `problems`.
+fn settings_modifiers(
+    settings: &HashMap<String, String>,
+    aliases: &HashMap<String, String>,
+    problems: &mut Vec<String>,
+) -> Vec<Event> {
+    let mut modifiers = Vec::new();
+    for parameter in ["CUSTOM_MODIFIERS", "LSTICK_ACTIVATION_MODIFIERS", "RSTICK_ACTIVATION_MODIFIERS"] {
+        let Some(list) = settings.get(parameter) else { continue };
+        for name in list.split('-').filter(|m| !m.is_empty()) {
+            match event_from_name(resolve_alias(name, aliases)) {
+                Some(event) => modifiers.push(event),
+                None => problems.push(format!("settings.{parameter}: {name:?} is not a button")),
+            }
+        }
+    }
+    modifiers
+}
+
 pub fn parse_modifiers(
     settings: &HashMap<String, String>,
     parameter: &str,
@@ -1267,7 +1408,9 @@ pub fn parse_modifiers(
         Some(modifiers) => modifiers
             .split('-')
             .filter(|m| !m.is_empty())
-            .filter_map(|m| parse_event_name(resolve_alias(m, aliases)))
+            // Quiet: an unknown name was reported when the file was parsed
+            // (`settings_modifiers`), and this runs again on every reinit.
+            .filter_map(|m| event_from_name(resolve_alias(m, aliases)))
             .collect(),
         None => Vec::new(),
     }
@@ -1279,3 +1422,7 @@ pub fn parse_modifiers(
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "config_value_tests.rs"]
+mod value_tests;

@@ -1,6 +1,6 @@
 Name:           makima-deckery
 Version:        2.0.0~beta1
-Release:        14%{?dist}
+Release:        15%{?dist}
 Summary:        Steam Deck-native input remapper for KDE Plasma desktop
 
 License:        GPL-3.0-only
@@ -91,6 +91,13 @@ udevadm control --reload-rules 2>/dev/null || true
 %{_udevrulesdir}/50-makima.rules
 
 %changelog
+* Mon Nov 30 2026 Philipp Schimmelfennig <philipp@plasma-deckery.dev> - 2.0.0~beta1-15
+- Override session for the onboarding tour: a temporary binding layer over the
+  control socket, ended by a QAM double-click (#65)
+- Pads and the gesture device have a click switch
+- The control socket carries out its commands itself, so none is lost while
+  the device tasks are rebuilt
+
 * Sat Nov 28 2026 Philipp Schimmelfennig <philipp@plasma-deckery.dev> - 2.0.0~beta1-14
 - Detect the desktop from the session environment, falling back to the
   running compositor; makima.service no longer hard-codes KDE

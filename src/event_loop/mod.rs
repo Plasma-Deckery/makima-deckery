@@ -8,6 +8,7 @@
 //! * `state` — gathering the snapshot the overlay reads
 //! * `ipc` — the control socket's commands
 //! * `sticks` — the four timer-driven motion loops
+//! * `override_hooks` — the reader's part in an override session
 //!
 //! What stays here is the struct, its construction, and the tasks that
 //! coordinate the rest: `start`, the Gaming Mode setter and its channel, the
@@ -18,6 +19,7 @@
 
 mod convert_event;
 mod ipc;
+mod override_hooks;
 mod read_event;
 mod state;
 mod sticks;
@@ -42,8 +44,10 @@ use std::{
     sync::Arc,
 };
 use crate::settings::Settings;
-use tokio::sync::{broadcast, mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, Mutex, Notify};
+use crate::override_session::OverrideSession;
 
+pub(crate) use ipc::{parse as parse_ipc_line, IpcCommand};
 
 
 
@@ -85,12 +89,14 @@ pub struct EventReader {
     state_cache: Arc<Mutex<Option<state::StateCache>>>,
     /// Raw IMU values (ABS_HAT2X, ABS_HAT2Y) — gyroscope/accelerometer, range 0..32767.
     imu_raw: Arc<Mutex<(i32, i32)>>,
-    /// When false, write_state_analog() is a no-op — no 60 Hz analog writes to state.json.
-    /// The UI sends "analog on"/"analog off" via the IPC socket to control this.
-    /// Owned by the device session, not by the reader: the HUD sends the
-    /// command only when it changes its mind, so a reader that started at
-    /// false after a rebuild stopped the export until the HUD toggled again.
-    analog_state_export: Arc<Mutex<bool>>,
+    /// The process's switches, set by the control socket: the analog export
+    /// (when off, write_state_analog() is a no-op), the pause, the Gaming
+    /// Mode requests — see `crate::process_switches`.
+    switches: crate::process_switches::Switches,
+    /// This reader's view of the pause, taken when it is built: what
+    /// `paused` above follows. Taken at construction rather than when its
+    /// loop starts, so a change in between is not missed.
+    pause_rx: Mutex<tokio::sync::watch::Receiver<bool>>,
     cursor_movement: Arc<Mutex<(i32, i32)>>,
     scroll_movement: Arc<Mutex<(i32, i32)>>,
     modifiers: Arc<Mutex<Vec<Event>>>,
@@ -139,6 +145,10 @@ pub struct EventReader {
     /// a state write now asks for one — including a detached task waiting on a
     /// spawned command, which holds a clone of the whole `Outputs`.
     state_write_rx: Mutex<Option<mpsc::Receiver<crate::output::action::Urgency>>>,
+    /// The override session, shared by every reader and the control socket.
+    /// While one is open the reader ends Gaming Mode and refuses it, and
+    /// passes it the presses of the emergency exit — see `override_hooks`.
+    override_session: Arc<OverrideSession>,
 }
 
 /// The effect side of a reader: where its actions go, plus the two handles the
@@ -169,7 +179,8 @@ impl EventReader {
         gaming_mode: Arc<Mutex<bool>>,
         gaming_mode_tx: mpsc::Sender<bool>,
         state_tx: StateWriterHandle,
-        analog_state_export: Arc<Mutex<bool>>,
+        switches: crate::process_switches::Switches,
+        override_session: Arc<OverrideSession>,
     ) -> Self {
         // The production ports. `last_action` and the publish channel are made
         // here because the reader keeps the other end of each: it reads the
@@ -194,7 +205,7 @@ impl EventReader {
         Self::assemble(
             base_config, registry, base_name, event_rx, is_tablet, max_abs_wheel,
             lizard_mode, modifiers, modifier_was_activated, environment, active_client,
-            window_changed, gaming_mode, gaming_mode_tx, state_tx, analog_state_export, ports,
+            window_changed, gaming_mode, gaming_mode_tx, state_tx, switches, ports, override_session,
         )
     }
 
@@ -220,8 +231,9 @@ impl EventReader {
         gaming_mode: Arc<Mutex<bool>>,
         gaming_mode_tx: mpsc::Sender<bool>,
         state_tx: StateWriterHandle,
-        analog_state_export: Arc<Mutex<bool>>,
+        switches: crate::process_switches::Switches,
         ports: Ports,
+        override_session: Arc<OverrideSession>,
     ) -> Self {
         let Ports { outputs, last_action, state_write_rx } = ports;
         let mut position_vector: Vec<i32> = Vec::new();
@@ -238,7 +250,10 @@ impl EventReader {
         let cursor_movement = Arc::new(Mutex::new((0, 0)));
         let scroll_movement = Arc::new(Mutex::new((0, 0)));
         let device_is_connected: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
-        let paused: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        // A reader started while paused — a rebuild with the HUD open —
+        // starts paused. It holds nothing yet, so there is nothing to release.
+        let mut pause_rx = switches.pause.subscribe();
+        let paused: Arc<Mutex<bool>> = Arc::new(Mutex::new(*pause_rx.borrow_and_update()));
         let held_keys: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
         let emitted_outputs: Arc<Mutex<crate::ledger::Ledger>> = Arc::new(Mutex::new(HashMap::new()));
         let current_config: Arc<Mutex<Arc<Config>>> =
@@ -284,7 +299,7 @@ impl EventReader {
             lstick_raw,
             rstick_raw,
             imu_raw,
-            analog_state_export,
+            switches,
             analog_snapshot,
             state_cache,
             cursor_movement,
@@ -312,10 +327,12 @@ impl EventReader {
             gaming_mode_tx,
             state_tx,
             state_write_rx: Mutex::new(Some(state_write_rx)),
+            override_session,
+            pause_rx: Mutex::new(pause_rx),
         }
     }
 
-    pub async fn start(&self, gaming_rx: mpsc::Receiver<bool>, ipc_rx: broadcast::Receiver<String>, session: Option<TrackpadSession>) {
+    pub async fn start(&self, gaming_rx: mpsc::Receiver<bool>, takes_gaming_requests: bool, session: Option<TrackpadSession>) {
         let name = self.base_name.clone();
         let name = &name;
         println!("{:?} detected, reading events. +{}ms since startup\n", name, crate::startup_ms());
@@ -332,7 +349,13 @@ impl EventReader {
             self.window_changed_loop(),
             self.gaming_mode_set_loop(gaming_rx),
             self.state_write_loop(state_rx),
-            self.ipc_command_loop(ipc_rx),
+            self.pause_loop(),
+            async {
+                if takes_gaming_requests {
+                    self.gaming_requests_loop().await;
+                }
+            },
+            self.override_loop(),
             async {
                 // The trackpad session is a producer of its own — hidraw
                 // frames, not events — and still performs its own effects. It
@@ -420,10 +443,20 @@ impl EventReader {
     /// Returns when all senders are dropped (device disconnected / non-KDE).
     async fn gaming_mode_set_loop(&self, mut rx: mpsc::Receiver<bool>) {
         while let Some(new_state) = rx.recv().await {
-            if new_state != *self.gaming_mode.lock().await {
-                println!("deckery: Gaming Mode trigger — channel, new_state={}", new_state);
-                self.set_gaming_mode(new_state, false).await;
-            }
+            self.apply_gaming_request(new_state).await;
+        }
+    }
+
+    /// One Gaming Mode request, from the channel or the control socket:
+    /// refused during an override session, applied if it changes anything.
+    pub(super) async fn apply_gaming_request(&self, new_state: bool) {
+        if new_state && self.override_session.is_active() {
+            println!("deckery: Gaming Mode refused — an override session is open");
+            return;
+        }
+        if new_state != *self.gaming_mode.lock().await {
+            println!("deckery: Gaming Mode trigger — channel, new_state={}", new_state);
+            self.set_gaming_mode(new_state, false).await;
         }
     }
 

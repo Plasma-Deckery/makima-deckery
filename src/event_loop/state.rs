@@ -72,7 +72,7 @@ impl EventReader {
     }
 
     pub(super) async fn write_state_analog(&self) {
-        if !*self.analog_state_export.lock().await {
+        if !self.switches.analog.is_on() {
             return;
         }
         self.write_state_inner(true).await;
@@ -139,7 +139,7 @@ impl EventReader {
         let lstick_raw = *self.lstick_raw.lock().await;
         let rstick_raw = *self.rstick_raw.lock().await;
         let imu_raw = *self.imu_raw.lock().await;
-        let analog_state_export = *self.analog_state_export.lock().await;
+        let analog_state_export = self.switches.analog.is_on();
         let lstick_dz = crate::analog::normalize_dz(self.settings.lstick.deadzone);
         let rstick_dz = crate::analog::normalize_dz(self.settings.rstick.deadzone);
         let lstick_x = crate::analog::normalize(lstick_raw.0);
@@ -241,6 +241,11 @@ impl EventReader {
         event_state["sticks"]    = sticks;
         event_state["imu"]       = imu;
         event_state["context"]["analog_state_export"] = serde_json::Value::Bool(analog_state_export);
+        // Laid over the cached part like the analog export, for the same
+        // reason: it is not an input of `build_state`, so it is no part of the
+        // cache key. What the session changes in the bindings arrives as a new
+        // config `Arc`, which the key does compare.
+        self.mark_override(&mut event_state);
         // Through the state port like everything else, carrying both the
         // snapshot and how urgently it is meant: an analog tick at 60 Hz is
         // dropped rather than allowed to hold up the event loop, a button or a
